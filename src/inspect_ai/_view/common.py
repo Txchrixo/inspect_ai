@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import urllib.parse
 from collections.abc import AsyncIterable, Awaitable, Callable
 from functools import partial
@@ -77,6 +78,17 @@ def normalize_uri(uri: str) -> str:
             path = path[1:]
 
         return f"file://{path}"
+
+
+# VS Code escapes characters such as `:` and `=`, the URIs the server returns don't.
+_PERCENT_ENCODED_URI = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*://[^/:]*/(?:[A-Za-z0-9._~/-]|%[0-9A-Fa-f]{2})*"
+)
+
+
+def is_percent_encoded_uri(uri: str) -> bool:
+    """Whether `uri` is percent-encoded the way VS Code does it."""
+    return "%" in uri and _PERCENT_ENCODED_URI.fullmatch(uri) is not None
 
 
 class AppConfig(BaseModel):

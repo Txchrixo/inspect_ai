@@ -42,6 +42,7 @@ from inspect_ai._view import fastapi_server
 from inspect_ai._view.common import (
     get_direct_url,
     get_log_bytes,
+    is_percent_encoded_uri,
     normalize_uri,
     read_eval_set_info_async,
     stream_log_bytes,
@@ -2481,6 +2482,197 @@ def test_fastapi_only_dir_access_policy_accepts_listed_file_uri(
         response = client.get(f"/logs/{encoded_uri}")
 
     assert response.status_code == 200
+
+
+def _vscode_uri(dir: Path) -> str:
+    """The URI that VS Code's `Uri.toString()` gives (`file:///c%3A/a%20b`)."""
+    path = dir.as_posix().lstrip("/")
+    if dir.drive:
+        path = path[0].lower() + path[1:]
+    return f"file:///{urllib.parse.quote(path, safe='/')}"
+
+
+def _listed_tasks(client: TestClient, log_dir: str) -> list[str]:
+    tasks = []
+    for route in ("logs", "log-files"):
+        response = client.get(f"/{route}", params={"log_dir": log_dir})
+        assert response.status_code == 200
+        tasks.append([entry["task"] for entry in response.json()["files"]])
+    assert tasks[0] == tasks[1]
+    return tasks[0]
+
+
+def _write_task_log(dir: Path, task: str) -> None:
+    dir.mkdir()
+    write_eval_log_named(dir, f"2025-01-01T00-00-00+00-00_{task}_id.eval", task, "id")
+
+
+def _only_dir_client(dir: Path) -> TestClient:
+    return fastapi.testclient.TestClient(
+        fastapi_server.view_server_app(
+            default_dir=str(dir),
+            decode_log_dir=True,
+            access_policy=fastapi_server.OnlyDirAccessPolicy(str(dir)),
+        )
+    )
+
+
+@pytest.mark.parametrize("name", ["logs", "my logs", "a%20b", "a#b", "x=1"])
+def test_fastapi_log_dir_accepts_vscode_uri(tmp_path: Path, name: str) -> None:
+    log_dir = tmp_path / name
+    _write_task_log(log_dir, "task")
+    (log_dir / "flow.yaml").write_text("name: flow")
+    (log_dir / "eval-set.json").write_text('{"eval_set_id": "set1", "tasks": []}')
+    (log_dir / "sub").mkdir()
+    (log_dir / "sub" / "flow.yaml").write_text("name: sub")
+    (log_dir / "sub" / "eval-set.json").write_text(
+        '{"eval_set_id": "set2", "tasks": []}'
+    )
+    uri = _vscode_uri(log_dir)
+
+    for default_dir in (tmp_path, log_dir):
+        with _only_dir_client(default_dir) as client:
+            assert _listed_tasks(client, uri) == ["task"]
+            dir_response = client.get("/log-dir", params={"log_dir": uri})
+            eval_set = client.get("/eval-set", params={"log_dir": uri})
+            flow = client.get("/flow", params={"log_dir": uri})
+            sub_eval_set = client.get(
+                "/eval-set", params={"log_dir": uri, "dir": "sub"}
+            )
+            sub_flow = client.get("/flow", params={"log_dir": uri, "dir": "sub"})
+        assert dir_response.status_code == 200
+        assert eval_set.status_code == 200
+        assert eval_set.json()["eval_set_id"] == "set1"
+        assert flow.status_code == 200
+        assert flow.text == "name: flow"
+        assert sub_eval_set.status_code == 200
+        assert sub_eval_set.json()["eval_set_id"] == "set2"
+        assert sub_flow.status_code == 200
+        assert sub_flow.text == "name: sub"
+
+
+@pytest.mark.parametrize("name", ["a%20b", "100%25", "a#b"])
+def test_fastapi_log_dir_keeps_uri_returned_by_server(
+    tmp_path: Path, name: str
+) -> None:
+    # The viewer sends back the `log_dir_uri` it was given, which isn't encoded.
+    log_dir = tmp_path / name
+    _write_task_log(log_dir, "parent")
+    _write_task_log(log_dir / "sub", "sub")
+
+    with _only_dir_client(log_dir) as client:
+        log_dir_uri = client.get("/logs").json()["log_dir_uri"]
+        assert sorted(_listed_tasks(client, log_dir_uri)) == ["parent", "sub"]
+        assert _listed_tasks(client, f"{log_dir_uri}/sub") == ["sub"]
+
+
+def test_fastapi_log_dir_keeps_percent_in_remote_default_dir() -> None:
+    bucket = "memory://log_dir_percent"
+    for dir, task in (("a%20b", "literal"), ("a%20b/sub", "sub"), ("a b", "decoded")):
+        write_fake_eval_log(f"{bucket.removeprefix('memory://')}/{dir}/{task}.eval")
+
+    def listed(default_dir: str, log_dir: str) -> list[str]:
+        app = fastapi_server.view_server_app(
+            default_dir=default_dir, decode_log_dir=True
+        )
+        with fastapi.testclient.TestClient(app) as client:
+            response = client.get("/logs", params={"log_dir": log_dir})
+        assert response.status_code == 200
+        return sorted(Path(f["name"]).stem for f in response.json()["files"])
+
+    assert listed(f"{bucket}/a%20b", f"{bucket}/a%20b") == ["literal", "sub"]
+    assert listed(f"{bucket}/a%20b", f"{bucket}/a%20b/sub") == ["sub"]
+    # without a `%` in the server's own log dir, the same URI is taken as encoded
+    assert listed(bucket, f"{bucket}/a%20b") == ["decoded"]
+
+
+def test_fastapi_log_dir_keeps_percent_in_other_directory(tmp_path: Path) -> None:
+    # The `=` shows that the URI isn't encoded: VS Code would send `%3D`.
+    literal = tmp_path / "x=a%20b"
+    _write_task_log(literal, "literal")
+    _write_task_log(tmp_path / "x=a b", "decoded")
+
+    with _only_dir_client(tmp_path) as client:
+        assert _listed_tasks(client, str(literal)) == ["literal"]
+        response = client.get("/logs", params={"log_dir": str(literal)})
+        assert _listed_tasks(client, response.json()["log_dir_uri"]) == ["literal"]
+
+
+@pytest.mark.parametrize("route", ["log-dir", "logs", "log-files", "eval-set", "flow"])
+def test_fastapi_log_dir_decoded_before_access_check(
+    tmp_path: Path, route: str
+) -> None:
+    checked: list[str] = []
+
+    class RecordingPolicy(fastapi_server.OnlyDirAccessPolicy):
+        async def can_list(self, request: Request, dir: str) -> bool:
+            checked.append(dir)
+            return await super().can_list(request, dir)
+
+    log_dir = tmp_path / "logs"
+    uri = f"{_vscode_uri(log_dir)}/%2e%2e/outside"
+
+    with fastapi.testclient.TestClient(
+        fastapi_server.view_server_app(
+            default_dir=str(log_dir),
+            access_policy=RecordingPolicy(str(log_dir)),
+            decode_log_dir=True,
+        )
+    ) as client:
+        response = client.get(f"/{route}", params={"log_dir": uri})
+
+    assert response.status_code == 403
+    assert checked == [urllib.parse.unquote(uri)]
+
+
+@pytest.mark.parametrize("token, listed", [(None, "literal"), ("token", "decoded")])
+def test_standalone_decodes_log_dir_only_with_token(
+    token: str | None, listed: str
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    # Only the VS Code extension, which starts the server with a token, sends
+    # encoded URIs. `memory://` gives the same ambiguous URI on every platform.
+    bucket = f"token_{token}"
+    write_fake_eval_log(f"{bucket}/a%20b/literal.eval")
+    write_fake_eval_log(f"{bucket}/a b/decoded.eval")
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=f"memory://{bucket}",
+        network_policy=resolve_viewer_network_policy(
+            bind_host="127.0.0.1", port=7575, authorization=token
+        ),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        response = client.get(
+            "/api/logs",
+            params={"log_dir": f"memory://{bucket}/a%20b"},
+            headers={"Authorization": token} if token else {},
+        )
+    assert response.status_code == 200
+    assert [Path(f["name"]).stem for f in response.json()["files"]] == [listed]
+
+
+@pytest.mark.parametrize(
+    "uri, encoded",
+    [
+        ("file:///c%3A/my%20logs", True),
+        ("file:///home/me/my%20logs", True),
+        ("s3://bucket/date%3D2026-01-01", True),
+        ("abfs://container@account/my%20logs", True),
+        ("file:///home/me/logs", False),
+        ("file://C:/a%20b", False),
+        ("file:///C:/a%20b", False),
+        ("s3://bucket/x=1/a%20b", False),
+        ("s3://bucket/a%20b c", False),
+        ("s3://bucket/100%", False),
+        ("/home/me/a%20b", False),
+        ("C:\\logs\\a%20b", False),
+        ("eval%20set", False),
+    ],
+)
+def test_is_percent_encoded_uri(uri: str, encoded: bool) -> None:
+    assert is_percent_encoded_uri(uri) is encoded
 
 
 def test_fastapi_only_dir_policy_integration(mock_s3_eval_file: str) -> None:

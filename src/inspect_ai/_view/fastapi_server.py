@@ -69,6 +69,8 @@ from .common import (
     get_log_info,
     get_log_size,
     get_logs,
+    is_percent_encoded_uri,
+    log_dir_uri,
     normalize_uri,
     parse_log_token,
     read_eval_set_info_async,
@@ -162,6 +164,7 @@ def view_server_app(
     allow_direct_urls: bool = True,
     show_shards: bool = False,
     trust_content: bool | None = None,
+    decode_log_dir: bool = False,
 ) -> "FastAPI":
     """Create the view server's JSON API.
 
@@ -179,6 +182,7 @@ def view_server_app(
         show_shards: List shard logs that a merged log already covers.
         trust_content: Reported in `/app-config`. False makes the viewer show
             every log's content as plain text; None defers to each log.
+        decode_log_dir: Decode a percent-encoded `log_dir`, as sent by VS Code.
     """
     app = FastAPI()
     app.add_middleware(RefuseHttpRedirectsMiddleware)
@@ -229,6 +233,19 @@ def view_server_app(
             return await policy.can_read(request, await _unmap_file(request, name))
 
         return can_read
+
+    def _requested_log_dir(log_dir: str) -> str:
+        """Decode `log_dir` if it is encoded. Call this before the access check.
+
+        The viewer sends `default_dir` back unencoded, even with a `%` in its name.
+        """
+        if not decode_log_dir or not is_percent_encoded_uri(log_dir):
+            return log_dir
+        for own_dir in (default_dir, log_dir_uri(default_dir) or ""):
+            if "%" in own_dir and f"{log_dir}/".startswith(f"{own_dir.rstrip('/')}/"):
+                return log_dir
+        # normalize_uri() would drop everything after a decoded `#`
+        return urllib.parse.unquote(log_dir)
 
     async def _validate_list(request: Request, file: str) -> None:
         if access_policy is not None:
@@ -406,8 +423,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogDirResponse:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = default_dir if log_dir is None else _requested_log_dir(log_dir)
         await _validate_list(request, log_dir)
         return get_log_dir(log_dir)
 
@@ -416,8 +432,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogFilesResponse:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = default_dir if log_dir is None else _requested_log_dir(log_dir)
         await _validate_list(request, log_dir)
 
         client_etag = request.headers.get("If-None-Match")
@@ -445,8 +460,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogListingResponse | Response:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = default_dir if log_dir is None else _requested_log_dir(log_dir)
         await _validate_list(request, log_dir)
         listing = await get_logs(
             await _map_file(request, log_dir),
@@ -475,7 +489,7 @@ def view_server_app(
         sub_dir: str = Query(None, alias="dir"),
     ) -> EvalSet | None:
         # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = log_dir if log_dir else default_dir
+        base_dir = _requested_log_dir(log_dir) if log_dir else default_dir
         if sub_dir and base_dir:
             eval_set_dir = base_dir + "/" + sub_dir.lstrip("/")
         elif sub_dir:
@@ -502,7 +516,7 @@ def view_server_app(
         sub_dir: str = Query(None, alias="dir"),
     ) -> Response:
         # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = log_dir if log_dir else default_dir
+        base_dir = _requested_log_dir(log_dir) if log_dir else default_dir
         if sub_dir and base_dir:
             flow_dir = base_dir + "/" + sub_dir.lstrip("/")
         elif sub_dir:
@@ -912,6 +926,8 @@ def standalone_view_app(
         allow_direct_urls=allow_direct_urls,
         show_shards=show_shards,
         trust_content=trust_content,
+        # the VS Code extension sends encoded URIs and always sets a token
+        decode_log_dir=network_policy.authorization is not None,
     )
 
     @api.get("/dist")
